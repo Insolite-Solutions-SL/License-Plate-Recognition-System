@@ -6,6 +6,7 @@ Este script permite ejecutar el proceso completo desde preparación de datos has
 
 import os
 import sys
+import json
 import argparse
 import subprocess
 import time
@@ -30,8 +31,12 @@ def print_step(step, description):
     print(f"{Colors.HEADER}{'='*80}{Colors.ENDC}\n")
 
 
-def run_command(cmd, description=None):
-    """Ejecuta un comando y muestra el resultado"""
+def run_command(cmd, description=None, capture=True):
+    """Ejecuta un comando y muestra el resultado.
+
+    With ``capture=False`` the child's output streams straight to the terminal (use it for long
+    runs such as training); the returned output is then ``None``.
+    """
     if description:
         print(f"{Colors.YELLOW}{description}{Colors.ENDC}")
 
@@ -39,21 +44,27 @@ def run_command(cmd, description=None):
 
     try:
         start_time = time.time()
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        if capture:
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        else:
+            result = subprocess.run(cmd, check=True)
         elapsed_time = time.time() - start_time
 
         print(
             f"{Colors.GREEN}Comando ejecutado correctamente en {elapsed_time:.2f} segundos{Colors.ENDC}"
         )
-        print(result.stdout)
-        return True, result.stdout
+        if capture:
+            print(result.stdout)
+            return True, result.stdout
+        return True, None
     except subprocess.CalledProcessError as e:
         print(f"{Colors.RED}Error al ejecutar el comando:{Colors.ENDC}")
         print(f"{Colors.RED}{e}{Colors.ENDC}")
-        print(f"{Colors.YELLOW}Salida del comando:{Colors.ENDC}")
-        print(e.stdout)
-        print(f"{Colors.RED}Error del comando:{Colors.ENDC}")
-        print(e.stderr)
+        if capture:
+            print(f"{Colors.YELLOW}Salida del comando:{Colors.ENDC}")
+            print(e.stdout)
+            print(f"{Colors.RED}Error del comando:{Colors.ENDC}")
+            print(e.stderr)
         return False, None
 
 
@@ -82,6 +93,21 @@ def combine_datasets(output_dir="data"):
     return run_command(cmd, description)
 
 
+def train_result_path():
+    """File where trainYolov11s.py reports the location of the weights it just trained."""
+    return os.path.join(os.path.abspath("runs"), "last_train.json")
+
+
+def read_train_result(path):
+    """Best-weights path recorded by the trainer, or ``None`` if missing/invalid/non-existent."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            best = json.load(fh).get("best_weights")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return best if best and os.path.isfile(best) else None
+
+
 def train_model(epochs=20, batch=16, device="0", data_path="data/data.yaml", imgsz=640):
     """Entrena el modelo YOLOv11s"""
     print_step(3, "Entrenamiento del modelo")
@@ -98,6 +124,12 @@ def train_model(epochs=20, batch=16, device="0", data_path="data/data.yaml", img
     # Obtener la ruta absoluta para data.yaml
     abs_data_path = os.path.abspath(data_path)
 
+    # The trainer writes where its weights are; the workflow reads that file instead of guessing
+    # run directories. A stale file from an older run is removed first.
+    result_json = train_result_path()
+    if os.path.exists(result_json):
+        os.remove(result_json)
+
     cmd = [
         "python",
         "trainYolov11s.py",
@@ -111,13 +143,15 @@ def train_model(epochs=20, batch=16, device="0", data_path="data/data.yaml", img
         abs_data_path,
         "--imgsz",
         str(imgsz),
+        "--result-json",
+        result_json,
     ]
 
     description = (
         f"Entrenando YOLOv11s por {epochs} épocas con batch={batch} en device={device}"
     )
 
-    return run_command(cmd, description)
+    return run_command(cmd, description, capture=False)
 
 
 def evaluate_model(
@@ -210,20 +244,12 @@ def complete_workflow(
         )
         return False
 
-    # Paso 3: Encontrar el último modelo entrenado
-    train_dirs = sorted(Path("runs/detect").glob("train*"))
-    if not train_dirs:
+    # Paso 3: Localizar el modelo que acaba de entrenar el trainer (no se adivina por directorios)
+    model_path = read_train_result(train_result_path())
+    if not model_path:
         print(
-            f"{Colors.RED}No se encontraron directorios de entrenamiento. Abortando flujo de trabajo.{Colors.ENDC}"
-        )
-        return False
-
-    latest_train_dir = str(train_dirs[-1])
-    model_path = os.path.join(latest_train_dir, "weights/best.pt")
-
-    if not os.path.exists(model_path):
-        print(
-            f"{Colors.RED}No se encontró el modelo en {model_path}. Abortando flujo de trabajo.{Colors.ENDC}"
+            f"{Colors.RED}El entrenamiento no dejó un modelo válido en {train_result_path()}. "
+            f"Abortando flujo de trabajo.{Colors.ENDC}"
         )
         return False
 
