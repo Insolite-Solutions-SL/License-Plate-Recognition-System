@@ -3,3 +3,6 @@ data/
 runs/
 .DS_Store
 *.pt
+# Test and Python caches
+.pytest_cache/
+__pycache__/
