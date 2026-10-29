@@ -114,12 +114,20 @@ def plan_combine_output(output_dir="data"):
         n += 1
 
 
-def combine_datasets(output_dir="data"):
+def combine_datasets(output_dir="data", split_mode="resplit"):
     """Combina los datasets de placas de matrícula.
+
+    ``split_mode="resplit"`` (default) is the OPERATING mode: with the known family rules it
+    splits by photo group and keeps val/test large (about 87/8/5 %). ``"preserve"`` keeps the
+    sources' own splits ("train wins") and leaves a very small clean holdout (val/test about
+    1.7 % of the images, +-6 pp mAP50-95 at 95 % confidence): use it only as a sanity check, not
+    to choose between similar models.
 
     Returns ``(success, data_yaml)``: the ``data.yaml`` of the combined dataset (it can be a
     sibling of ``output_dir`` when ``output_dir`` already holds data this workflow did not generate).
     """
+    if split_mode not in ("resplit", "preserve"):
+        raise ValueError(f"split_mode must be 'resplit' or 'preserve', got {split_mode!r}")
     print_step(2, "Combinación de datasets")
 
     try:
@@ -132,9 +140,14 @@ def combine_datasets(output_dir="data"):
             f"{Colors.YELLOW}'{output_dir}' ya contiene datos que combineDatasets.py no generó; "
             f"no se tocan. El dataset combinado se escribe en '{chosen}'.{Colors.ENDC}"
         )
-    cmd = ["python", "combineDatasets.py", "--output-dir", chosen]
+    cmd = ["python", "combineDatasets.py", "--output-dir", chosen, "--split-mode", split_mode]
     if overwrite:
         cmd.append("--overwrite")
+    if split_mode == "preserve":
+        print(
+            f"{Colors.YELLOW}preserve deja val/test muy pequeños: úsalo como holdout de cordura; "
+            f"para trabajar y elegir modelos usa resplit.{Colors.ENDC}"
+        )
     description = "Combinando datasets en una estructura unificada"
 
     success, _ = run_command(cmd, description, capture=False)

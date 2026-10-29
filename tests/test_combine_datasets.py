@@ -350,10 +350,54 @@ def test_the_real_default_family_patterns_match_the_known_names():
     import re
     names = {"xemay12_jpg.rf.ab.jpg": "xemay", "xemayBigPlate10_jpg.rf.ab.jpg": "xemay", "CarLongPlateGen3486_jpg.rf.ab.jpg": "CarLongPlate",
              "CarLongPlate112_jpg.rf.ab.jpg": "CarLongPlate", "boderquandoi100_jpg.rf.ab.jpg": "augmented",
-             "rotatengoaigiao0_jpg.rf.ab.jpg": "augmented", "IMG_7909_MOV-0048_jpg.rf.ab.jpg": "video",
+             "rotatengoaigiao0_jpg.rf.ab.jpg": "augmented", "IMG_7909_MOV-0048_jpg.rf.ab.jpg": "video", "IMG_0239_mp4-0012_jpg.rf.ab.jpg": "video",
+             "IMG_8133_jpg.rf.ab.jpg": "imgrange",
              "Screenshot-2024-10-19-at-3-08-24-AM_jpg.rf.ab.jpg": "screenshot", "Screenshot-2025-01-20-at-8_50_36-PM_png.rf.ab.jpg": "screenshot"}
     for name, expected in names.items():
         hits = [rule[2] for rule in cd.DEFAULT_FAMILIES if re.match(rule[1], name, re.IGNORECASE)]
         assert hits[:1] == [expected], (name, hits)
-    for name in ("pic_021_jpg.rf.ab.jpg", "Cars107_png.rf.ab.jpg", "IMG_0014_JPG.rf.ab.jpg", "plate_jpg.rf.ab.jpg"):
+    for name in ("pic_021_jpg.rf.ab.jpg", "Cars107_png.rf.ab.jpg", "plate_jpg.rf.ab.jpg", "IMG_123456_jpg.rf.ab.jpg"):
         assert not any(re.match(rule[1], name, re.IGNORECASE) for rule in cd.DEFAULT_FAMILIES), name
+
+
+# ------------------------------------------------------------------ round 4: Turkey families, documented operating mode
+
+
+def test_turkey_sequences_are_grouped_by_video_hour_and_hundred(tmp_path):
+    src = tmp_path / "turkey"
+    write_data_yaml(src, ["plate"])
+    splits = ("train", "valid", "test")
+    k = 0
+    def add(name):
+        nonlocal k
+        write_item(src, splits[k % 3], name, photo(2000 + k), [BOX])
+        k += 1
+    for n in range(6):
+        add(f"IMG_0239_mp4-{n:04d}_jpg.rf.aa{n:02x}.jpg")                       # _mp4 video frames (the old regex missed them)
+    for minute in range(6):
+        add(f"Screenshot-2025-01-20-at-8_{50 + minute}_36-PM_png.rf.bb{minute:02x}.jpg")  # same hour, other minutes
+    add("Screenshot-2025-01-20-at-9_05_11-PM_png.rf.bb10.jpg")                   # another hour: another group
+    for n in (33, 34, 35, 71):
+        add(f"IMG_81{n:02d}_jpg.rf.cc{n:02x}.jpg")                               # consecutive photo numbers (same hundred)
+    add("IMG_8233_jpg.rf.cc99.jpg")                                              # next hundred
+    for n in range(20):
+        add(f"loose{n}_jpg.rf.dd{n:02x}.jpg")
+    out = tmp_path / "out"
+    cd.main(["--sources", str(src), "--source-names", "turkey150", "--output-dir", str(out), "--workers", "0", "--no-orb-link",
+             "--split-mode", "resplit", "--seed", "1"])
+    found = split_map(str(out))
+    assert len({found[f"IMG_0239_mp4-{n:04d}_jpg.rf.aa{n:02x}.jpg"] for n in range(6)}) == 1
+    assert len({found[f"Screenshot-2025-01-20-at-8_{50 + m}_36-PM_png.rf.bb{m:02x}.jpg"] for m in range(6)}) == 1
+    assert len({found[f"IMG_81{n:02d}_jpg.rf.cc{n:02x}.jpg"] for n in (33, 34, 35, 71)}) == 1
+    families = json.load(open(out / "integrity_report.json"))["groups"]["families"]
+    assert families == {"turkey150:video:IMG_0239_mp4": 6, "turkey150:screenshot:Screenshot-2025-01-20-at-8": 6,
+                        "turkey150:imgrange:IMG_81": 4}
+
+
+def test_split_mode_help_documents_resplit_as_the_operating_mode(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cd.main(["--help"])
+    assert exc.value.code == 0
+    text = " ".join(capsys.readouterr().out.split()).lower()
+    assert "resplit" in text and "modo de trabajo" in text
+    assert "holdout" in text and "cordura" in text and "preserve" in text

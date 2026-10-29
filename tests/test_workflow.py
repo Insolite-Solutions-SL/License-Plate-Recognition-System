@@ -102,7 +102,7 @@ def test_combine_step_passes_the_output_dir_and_overwrite_only_when_safe(tmp_pat
     monkeypatch.setattr(wf, "run_command", lambda cmd, description=None, capture=True: (calls.append((cmd, capture)) or (True, "")))
     ok, data_yaml = wf.combine_datasets()
     assert ok and data_yaml == os.path.join("data", "data.yaml")
-    assert calls[-1][0][-2:] == ["--output-dir", "data"] and "--overwrite" not in calls[-1][0] and calls[-1][1] is False
+    assert calls[-1][0][2:4] == ["--output-dir", "data"] and "--overwrite" not in calls[-1][0] and calls[-1][1] is False
     marker("data")
     ok, data_yaml = wf.combine_datasets()
     assert "--overwrite" in calls[-1][0] and data_yaml == os.path.join("data", "data.yaml")
@@ -147,3 +147,20 @@ def test_combine_step_reports_an_unusable_output_instead_of_crashing(tmp_path, m
     monkeypatch.setattr(wf, "run_command", lambda *a, **k: pytest.fail("must not run"))
     assert wf.combine_datasets() == (False, None)
     assert "not a directory" in capsys.readouterr().out
+
+
+def test_combine_step_uses_resplit_by_default_and_preserve_on_request(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(wf, "run_command", lambda cmd, description=None, capture=True: (calls.append(cmd) or (True, "")))
+    wf.combine_datasets()
+    assert calls[-1][calls[-1].index("--split-mode") + 1] == "resplit"
+    wf.combine_datasets(output_dir="clean", split_mode="preserve")
+    assert calls[-1][calls[-1].index("--split-mode") + 1] == "preserve"
+    with pytest.raises(ValueError, match="split_mode"):
+        wf.combine_datasets(split_mode="nope")
+
+
+def test_workflow_documents_resplit_as_the_operating_mode():
+    doc = wf.combine_datasets.__doc__
+    assert "resplit" in doc and "preserve" in doc and "holdout" in doc

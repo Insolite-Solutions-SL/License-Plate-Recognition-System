@@ -49,8 +49,9 @@ DEFAULT_FAMILIES = (
     ("*", r"^xemay", "xemay"),                      # one fixed parking camera (also xemayBigPlate*)
     ("*", r"^CarLongPlate", "CarLongPlate"),        # generated plates on shared templates (also CarLongPlateGen*)
     ("*", r"^(?:crop|rotate|brightness|boder)?(?P<family>(?:quandoi|ngoaigiao)\d+)", "augmented"),
-    ("*", r"^(?P<family>IMG_\d+_MOV)-\d+", "video"),                                       # Turkey video frames
-    ("*", r"^(?P<family>Screenshot-\d{4}-\d{2}-\d{2}-at-\d{1,2}[-_]\d{2})", "screenshot"),  # Turkey screenshots by minute
+    ("*", r"^(?P<family>IMG_\d+_(?:MOV|MP4))", "video"),                    # Turkey video frames (IMG_0239_mp4-0012, IMG_1295_MOV-0003)
+    ("*", r"^(?P<family>Screenshot-\d{4}-\d{2}-\d{2}-at-\d{1,2})[-_]", "screenshot"),  # Turkey screenshots: same date and hour
+    ("*", r"^(?P<family>IMG_\d{2})\d{2}(?!\d)", "imgrange"),                # Turkey photos numbered consecutively (IMG_8133, IMG_8134): by hundred
 )
 
 
@@ -288,7 +289,10 @@ def main(argv=None):
     parser.add_argument("--source-names", nargs="+", help="Una etiqueta corta por fuente (por defecto, el nombre del directorio)")
     parser.add_argument("--output-dir", default="data", help="Directorio de salida (nuevo o generado antes con --overwrite)")
     parser.add_argument("--split-mode", choices=["preserve", "resplit"], default="preserve",
-                        help="preserve: respeta los splits de origen (train gana); resplit: reparte por grupo de foto")
+                        help="resplit = MODO DE TRABAJO (con las familias de fábrica): reparte por grupo de foto "
+                             "(val/test grandes, ~87/8/5 %%). preserve = holdout limpio pequeño (val/test ~1,7 %% del total, "
+                             "ruido de ±6 pp en mAP50-95 al 95 %% de confianza): úsalo solo como comprobación de cordura, "
+                             "no para elegir entre modelos parecidos")
     parser.add_argument("--ratios", nargs=3, type=float, metavar=("TRAIN", "VALID", "TEST"), default=list(DEFAULT_RATIOS),
                         help="Proporciones para --split-mode resplit")
     parser.add_argument("--seed", type=int, default=0)
