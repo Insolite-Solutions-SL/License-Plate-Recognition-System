@@ -139,6 +139,8 @@ YOLO crea directorios con nombres incrementales para cada nueva ejecución de en
    python combineDatasets.py
    ```
 
+   La combinación descarta duplicados entre fuentes y **nunca parte un grupo de fotos entre splits**: agrupa augmentations con otro nombre, recortes/marcas de agua (enlaces ORB) y *familias* de fábrica (la cámara fija `xemay*`, las plantillas `CarLongPlate*`, los fotogramas de vídeo/capturas de Turkey...) en un solo grupo, de modo que val/test salen de cámaras distintas a las de train. Con `--split-mode preserve` (por defecto) un grupo con alguna imagen en train va entero a train, así que val/test se reducen; con `--split-mode resplit` los grupos de más de `--max-group-size` (500) van enteros a train. Opciones: `--family [FUENTE:]NOMBRE=REGEX`, `--single-group-source TAG`, `--no-default-families`, `--no-orb-link`. Salida: `integrity_report.json` (con `groups.families` y `groups.oversize`), `manifest.csv` y `splits/`.
+
 3. **Entrenar el modelo**:
 
    ```bash
