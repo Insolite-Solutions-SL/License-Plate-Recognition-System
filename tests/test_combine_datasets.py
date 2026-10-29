@@ -265,3 +265,95 @@ def test_a_source_without_label_files_names_the_reason(sources, tmp_path):
     write_item(bare, "train", "z.jpg", photo(5), [], with_label=False)
     with pytest.raises(ValueError, match="no label"):
         cd.combine_datasets(sources + [str(bare)], str(tmp_path / "out"), source_names=["lpr4", "turkey", "vrp2", "bare"])
+
+
+# ------------------------------------------------------------------ round 3: known camera families, oversize groups
+
+
+@pytest.fixture
+def camera_source(tmp_path):
+    """LPR4-like source: a fixed parking camera ('xemay*'), a video, an augmented family and loose photos."""
+    src = tmp_path / "lpr4"
+    write_data_yaml(src, ["plate"])
+    splits = ("train", "valid", "test")
+    for k in range(18):  # one camera, unrelated pixels, scattered over the source splits
+        write_item(src, splits[k % 3], f"xemay{k}_jpg.rf.aa{k:02x}.jpg", photo(800 + k), [BOX])
+    for k in range(6):  # frames of one video
+        write_item(src, splits[k % 3], f"IMG_1295_MOV-{k:04d}_jpg.rf.bb{k:02x}.jpg", photo(900 + k), [BOX])
+    write_item(src, "train", "quandoi65_jpg.rf.cc01.jpg", photo(950), [BOX])
+    write_item(src, "test", "cropquandoi65_jpg.rf.cc02.jpg", photo(951), [BOX])   # augmentation with another prefix
+    for k in range(30):
+        write_item(src, splits[k % 3], f"loose{k}_jpg.rf.dd{k:02x}.jpg", photo(1000 + k), [BOX])
+    return str(src)
+
+
+def split_map(out):
+    return {n.split("__", 1)[1]: s for s in SPLITS for n in os.listdir(os.path.join(out, s, "images"))}
+
+
+def run_cli(src, out, *extra):
+    return cd.main(["--sources", src, "--source-names", "lpr4", "--output-dir", str(out), "--workers", "0", "--no-orb-link", *extra])
+
+
+def test_default_camera_families_keep_cameras_videos_and_augmentations_together(camera_source, tmp_path):
+    out = tmp_path / "out"
+    run_cli(camera_source, out, "--split-mode", "resplit", "--seed", "4", "--ratios", "0.5", "0.25", "0.25")
+    found = split_map(str(out))
+    assert len({found[f"xemay{k}_jpg.rf.aa{k:02x}.jpg"] for k in range(18)}) == 1
+    assert len({found[f"IMG_1295_MOV-{k:04d}_jpg.rf.bb{k:02x}.jpg"] for k in range(6)}) == 1
+    assert found["quandoi65_jpg.rf.cc01.jpg"] == found["cropquandoi65_jpg.rf.cc02.jpg"]
+    report = json.load(open(out / "integrity_report.json"))
+    assert report["groups"]["families"] == {"lpr4:xemay": 18, "lpr4:video:IMG_1295_MOV": 6, "lpr4:augmented:quandoi65": 2}
+    assert report["params"]["family_rules"] == [list(r) for r in cd.DEFAULT_FAMILIES]
+
+
+def test_no_default_families_flag_and_library_default(camera_source, tmp_path):
+    out = tmp_path / "off"
+    run_cli(camera_source, out, "--no-default-families", "--split-mode", "resplit", "--seed", "4")
+    assert json.load(open(out / "integrity_report.json"))["groups"]["families"] == {}
+    assert len({split_map(str(out))[f"xemay{k}_jpg.rf.aa{k:02x}.jpg"] for k in range(18)}) > 1
+    lib = cd.combine_datasets([camera_source], str(tmp_path / "lib"), source_names=["lpr4"],
+                              integrity=di.IntegrityConfig(split_mode="preserve", orb_link=False))
+    assert lib["groups"]["families"] == {}  # a caller that passes its own config decides
+
+
+def test_preserve_mode_sends_a_whole_family_to_train(camera_source, tmp_path):
+    out = tmp_path / "pre"
+    run_cli(camera_source, out)
+    found = split_map(str(out))
+    assert {found[f"xemay{k}_jpg.rf.aa{k:02x}.jpg"] for k in range(18)} == {"train"}  # train wins for the whole camera
+
+
+def test_oversize_families_go_whole_to_train_in_resplit_and_are_reported(camera_source, tmp_path):
+    for seed in range(4):
+        out = tmp_path / f"o{seed}"
+        run_cli(camera_source, out, "--split-mode", "resplit", "--seed", str(seed), "--max-group-size", "10")
+        found = split_map(str(out))
+        assert {found[f"xemay{k}_jpg.rf.aa{k:02x}.jpg"] for k in range(18)} == {"train"}
+    rep = json.load(open(tmp_path / "o0" / "integrity_report.json"))
+    assert rep["groups"]["oversize"] == {"threshold": 10, "groups": 1, "images": 18, "largest": [18]}
+    assert all(r["any"] == 0 for r in rep["leakage"].values())
+
+
+def test_custom_family_and_single_group_source_flags(camera_source, tmp_path):
+    out = tmp_path / "custom"
+    run_cli(camera_source, out, "--no-default-families", "--family", "loose=^loose", "--split-mode", "resplit", "--seed", "1")
+    assert len({split_map(str(out))[f"loose{k}_jpg.rf.dd{k:02x}.jpg"] for k in range(30)}) == 1
+    whole = tmp_path / "whole"
+    run_cli(camera_source, whole, "--no-default-families", "--single-group-source", "lpr4", "--split-mode", "resplit")
+    assert len(set(split_map(str(whole)).values())) == 1
+    with pytest.raises(SystemExit):
+        run_cli(camera_source, tmp_path / "bad", "--family", "nonsense")
+
+
+def test_the_real_default_family_patterns_match_the_known_names():
+    import re
+    names = {"xemay12_jpg.rf.ab.jpg": "xemay", "xemayBigPlate10_jpg.rf.ab.jpg": "xemay", "CarLongPlateGen3486_jpg.rf.ab.jpg": "CarLongPlate",
+             "CarLongPlate112_jpg.rf.ab.jpg": "CarLongPlate", "boderquandoi100_jpg.rf.ab.jpg": "augmented",
+             "rotatengoaigiao0_jpg.rf.ab.jpg": "augmented", "IMG_7909_MOV-0048_jpg.rf.ab.jpg": "video",
+             "Screenshot-2024-10-19-at-3-08-24-AM_jpg.rf.ab.jpg": "screenshot", "Screenshot-2025-01-20-at-8_50_36-PM_png.rf.ab.jpg": "screenshot"}
+    for name, expected in names.items():
+        hits = [rule[2] for rule in cd.DEFAULT_FAMILIES if re.match(rule[1], name, re.IGNORECASE)]
+        assert hits[:1] == [expected], (name, hits)
+    for name in ("pic_021_jpg.rf.ab.jpg", "Cars107_png.rf.ab.jpg", "IMG_0014_JPG.rf.ab.jpg", "plate_jpg.rf.ab.jpg"):
+        assert not any(re.match(rule[1], name, re.IGNORECASE) for rule in cd.DEFAULT_FAMILIES), name

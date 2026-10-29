@@ -42,6 +42,18 @@ MANIFEST_HEADER = ["out_path", "source", "source_split", "source_path", "md5", "
                    "group_id", "split", "status", "reason"]
 
 
+# Known families of this dataset: every file of a family is ONE group, so its images never straddle
+# splits and val/test come from different cameras / videos than train. Patterns match the start of
+# the file name (Roboflow suffix included); "(?P<family>...)" gives one group per captured value.
+DEFAULT_FAMILIES = (
+    ("*", r"^xemay", "xemay"),                      # one fixed parking camera (also xemayBigPlate*)
+    ("*", r"^CarLongPlate", "CarLongPlate"),        # generated plates on shared templates (also CarLongPlateGen*)
+    ("*", r"^(?:crop|rotate|brightness|boder)?(?P<family>(?:quandoi|ngoaigiao)\d+)", "augmented"),
+    ("*", r"^(?P<family>IMG_\d+_MOV)-\d+", "video"),                                       # Turkey video frames
+    ("*", r"^(?P<family>Screenshot-\d{4}-\d{2}-\d{2}-at-\d{1,2}[-_]\d{2})", "screenshot"),  # Turkey screenshots by minute
+)
+
+
 def default_integrity():
     return di.IntegrityConfig(split_mode="preserve", ratios=DEFAULT_RATIOS)
 
@@ -82,6 +94,7 @@ def _collect(tags, paths):
                 "without_label_skipped": 0, "unreadable": 0}
         if found.unrecognized:
             info["unrecognized_dirs"] = found.unrecognized
+            print(f"WARNING: source {tag!r}: image folders not recognised as a split are ignored: {found.unrecognized}")
         for split, img_path, label in found.entries:
             if label is None:
                 info["without_label_skipped"] += 1
@@ -151,6 +164,9 @@ def combine_datasets(dataset_paths, output_dir, *, source_names=None, integrity=
     tags = _source_tags(paths, source_names)
     if not cfg.source_priority:
         cfg.source_priority = list(tags)
+    for rule_source, _pattern, rule_name in cfg.family_rules:
+        if rule_source != "*" and rule_source not in tags:
+            raise ValueError(f"family rule {rule_name!r} refers to unknown source {rule_source!r}; sources: {tags}")
     for source in paths:
         _read_class_names(source)  # every source must be single-class
     if not overwrite:  # fail fast; with --overwrite the check runs right before writing
@@ -168,7 +184,8 @@ def combine_datasets(dataset_paths, output_dir, *, source_names=None, integrity=
     index_of = {id(it): i for i, it in enumerate(items)}
 
     grouping = di.build_groups(readable, cfg, workers=workers)
-    split_of = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS)
+    split_of = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS,
+                                max_group_size=cfg.max_group_size)
     leakage = di.leakage_report(readable, split_of, cfg)
     leaked = {s: r for s, r in leakage.items() if r["any"] > 0}
     if leaked:
@@ -243,7 +260,9 @@ def combine_datasets(dataset_paths, output_dir, *, source_names=None, integrity=
         },
         "groups": {"count": grouping.stats["groups"], "max_size": grouping.stats["max_group_size"],
                    "size_hist": grouping.stats["group_size_hist"], "orb": grouping.stats["orb"],
-                   "mirror_unconfirmed_grouped": grouping.stats["phash_mirror_unconfirmed"]},
+                   "mirror_unconfirmed_grouped": grouping.stats["phash_mirror_unconfirmed"],
+                   "families": grouping.stats["families"],
+                   "oversize": di.oversize_report(readable, grouping, cfg.max_group_size)},
         "split_counts": split_counts,
         "class_hist": {s: dict(hist[s]) for s in SPLITS},
         "images_without_boxes": no_boxes,
@@ -276,6 +295,15 @@ def main(argv=None):
     parser.add_argument("--phash-threshold", type=int, default=4)
     parser.add_argument("--ncc-min", type=float, default=0.95)
     parser.add_argument("--no-stem-dedup", action="store_true", help="Agrupa pero no descarta copias entre fuentes con el mismo stem")
+    parser.add_argument("--family", action="append", default=[], metavar="[SOURCE:]NAME=REGEX",
+                        help="Los ficheros cuyo nombre case con REGEX son UN grupo (cámara fija, familia de plantillas, vídeo). "
+                             "Un grupo (?P<family>...) da un grupo por valor. Repetible; se suma a los de fábrica")
+    parser.add_argument("--no-default-families", action="store_true",
+                        help="No aplica las familias de fábrica (xemay, CarLongPlate, vídeos y capturas de Turkey...)")
+    parser.add_argument("--single-group-source", action="append", default=[], metavar="TAG",
+                        help="Trata toda la fuente TAG como un grupo (cámara fija): sus imágenes nunca se reparten entre splits")
+    parser.add_argument("--max-group-size", type=int, default=500,
+                        help="Los grupos mayores que esto no se parten: con resplit van enteros a train")
     parser.add_argument("--no-orb-link", action="store_true",
                         help="Omite los enlaces ORB que agrupan recortes / marcas de agua / recoloreados (más rápido, más fugas)")
     parser.add_argument("--overwrite", action="store_true", help="Reemplaza los ficheros generados en una ejecución previa")
@@ -285,7 +313,15 @@ def main(argv=None):
     for source in args.sources:
         if not os.path.isdir(source):
             parser.error(f"source directory does not exist: {source}")
+    try:
+        family_rules = tuple(([] if args.no_default_families else list(DEFAULT_FAMILIES))
+                             + [di.parse_family_rule(t) for t in args.family]
+                             + [di.parse_family_rule("source=.*", whole_source=tag) for tag in args.single_group_source])
+    except ValueError as exc:
+        parser.error(str(exc))
     integrity = di.IntegrityConfig(
+        family_rules=family_rules,
+        max_group_size=args.max_group_size,
         phash_threshold=args.phash_threshold,
         ncc_min=args.ncc_min,
         stem_dedup=not args.no_stem_dedup,
