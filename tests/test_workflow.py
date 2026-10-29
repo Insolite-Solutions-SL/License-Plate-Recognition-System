@@ -131,3 +131,19 @@ def test_complete_workflow_trains_and_evaluates_on_the_dataset_that_was_just_bui
     monkeypatch.setattr(wf, "list_models", lambda: (True, None))
     assert wf.complete_workflow(epochs=1, batch=2, device="cpu") is True
     assert seen["train"]["data_path"] == "data_integrity/data.yaml" == seen["eval"]["data_path"]
+
+
+def test_plan_combine_output_rejects_a_file_named_like_the_output(tmp_path):
+    out = tmp_path / "data"
+    out.write_text("i am a file")
+    with pytest.raises(ValueError, match="not a directory"):
+        wf.plan_combine_output(str(out))
+    assert out.read_text() == "i am a file"
+
+
+def test_combine_step_reports_an_unusable_output_instead_of_crashing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    open("data", "w").write("file")
+    monkeypatch.setattr(wf, "run_command", lambda *a, **k: pytest.fail("must not run"))
+    assert wf.combine_datasets() == (False, None)
+    assert "not a directory" in capsys.readouterr().out

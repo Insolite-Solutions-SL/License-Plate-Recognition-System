@@ -94,6 +94,8 @@ def plan_combine_output(output_dir="data"):
       ``<output_dir>_integrity``, ``<output_dir>_integrity2``... instead.
     """
     marker = "integrity_report.json"
+    if os.path.exists(output_dir) and not os.path.isdir(output_dir):
+        raise ValueError(f"'{output_dir}' exists and is not a directory; move it or choose another output directory")
 
     def usable(path):
         return not os.path.exists(path) or not os.listdir(path)
@@ -120,7 +122,11 @@ def combine_datasets(output_dir="data"):
     """
     print_step(2, "Combinación de datasets")
 
-    chosen, overwrite = plan_combine_output(output_dir)
+    try:
+        chosen, overwrite = plan_combine_output(output_dir)
+    except ValueError as exc:
+        print(f"{Colors.RED}{exc}{Colors.ENDC}")
+        return False, None
     if chosen != output_dir:
         print(
             f"{Colors.YELLOW}'{output_dir}' ya contiene datos que combineDatasets.py no generó; "
