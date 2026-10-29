@@ -189,3 +189,79 @@ def test_cli_refuses_an_existing_output_directory(sources, tmp_path, capsys):
     assert exc.value.code != 0 and "not empty" in capsys.readouterr().err
     assert (out / "data.yaml").read_text() == "old"
     assert cd.main(argv[:-4] + ["--output-dir", str(tmp_path / "new"), "--workers", "0", "--seed", "3"]) == 0
+
+
+# ------------------------------------------------------------------ round 2: ORB links, layouts, empty sources
+
+from synth import crop_zoom, rich_photo  # noqa: E402
+
+
+def test_orb_links_keep_a_crop_in_the_split_of_its_original(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root in (a, b):
+        write_data_yaml(root, ["plate"])
+    base = rich_photo(1)
+    write_item(a, "train", "scene_jpg.rf.aa11.jpg", base, [BOX])
+    write_item(b, "test", "other_name_jpg.rf.bb22.jpg", crop_zoom(base), [BOX])  # a different crop of the same photo
+    for k in range(3):
+        write_item(b, "test", f"t{k}_jpg.rf.cc33.jpg", rich_photo(50 + k), [BOX])
+    on = tmp_path / "on"
+    off = tmp_path / "off"
+    report = cd.combine_datasets([str(a), str(b)], str(on), source_names=["a", "b"])
+    cd.combine_datasets([str(a), str(b)], str(off), source_names=["a", "b"], integrity=di.IntegrityConfig(split_mode="preserve", orb_link=False))
+    where_on = {n: s for s in SPLITS for n in os.listdir(on / s / "images")}
+    where_off = {n: s for s in SPLITS for n in os.listdir(off / s / "images")}
+    assert where_on["b__other_name_jpg.rf.bb22.jpg"] == where_on["a__scene_jpg.rf.aa11.jpg"] == "train"
+    assert where_off["b__other_name_jpg.rf.bb22.jpg"] == "test"
+    assert report["groups"]["orb"]["linked"] >= 1 and report["params"]["orb_link"] is True
+
+
+def test_cli_no_orb_link_flag(sources, tmp_path):
+    out = tmp_path / "out"
+    assert cd.main(["--sources", *sources, "--source-names", "lpr4", "turkey", "vrp2", "--output-dir", str(out), "--workers", "0",
+                    "--no-orb-link"]) == 0
+    assert json.load(open(out / "integrity_report.json"))["params"]["orb_link"] is False
+
+
+def test_val_inverted_and_flat_sources_are_read(tmp_path):
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    for root in (a, b, c):
+        write_data_yaml(root, ["plate"])
+    write_item(a, "train", "a0_jpg.rf.aa11.jpg", photo(1), [BOX])
+    write_item(a, "val", "a1_jpg.rf.bb22.jpg", photo(2), [BOX])
+    for k in range(2):
+        for part, name in (("images", f"b{k}.jpg"), ("labels", f"b{k}.txt")):
+            (b / part / "train").mkdir(parents=True, exist_ok=True)
+        photo(10 + k).convert("RGB").save(b / "images" / "train" / f"b{k}.jpg")
+        (b / "labels" / "train" / f"b{k}.txt").write_text(BOX + "\n")
+    (c / "images").mkdir()
+    (c / "labels").mkdir()
+    for k in range(3):
+        photo(20 + k).convert("RGB").save(c / "images" / f"c{k}.jpg")
+        (c / "labels" / f"c{k}.txt").write_text(BOX + "\n")
+    report = cd.combine_datasets([str(a), str(b), str(c)], str(tmp_path / "out"), source_names=["a", "b", "c"],
+                                 integrity=di.IntegrityConfig(split_mode="resplit", orb_link=False, seed=2))
+    assert {k: v["layout"] for k, v in report["inputs"].items()} == {"a": "standard", "b": "inverted", "c": "flat"}
+    assert {k: v["images"] for k, v in report["inputs"].items()} == {"a": 2, "b": 2, "c": 3}
+    assert sum(report["split_counts"].values()) == 7
+
+
+def test_a_source_that_contributes_no_images_is_an_error(sources, tmp_path, capsys):
+    empty = tmp_path / "empty"
+    write_data_yaml(empty, ["plate"])
+    write_item(empty, "extra", "z.jpg", photo(5), [BOX])
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="contributes 0 images") as exc:
+        cd.combine_datasets(sources + [str(empty)], str(out), source_names=["lpr4", "turkey", "vrp2", "empty"])
+    assert "empty" in str(exc.value) and "extra" in str(exc.value) and not out.exists()
+    with pytest.raises(SystemExit) as sysexit:
+        cd.main(["--sources", *sources, str(empty), "--output-dir", str(out), "--workers", "0"])
+    assert sysexit.value.code != 0 and "contributes 0 images" in capsys.readouterr().err and not out.exists()
+
+
+def test_a_source_without_label_files_names_the_reason(sources, tmp_path):
+    bare = tmp_path / "bare"
+    write_data_yaml(bare, ["plate"])
+    write_item(bare, "train", "z.jpg", photo(5), [], with_label=False)
+    with pytest.raises(ValueError, match="no label"):
+        cd.combine_datasets(sources + [str(bare)], str(tmp_path / "out"), source_names=["lpr4", "turkey", "vrp2", "bare"])

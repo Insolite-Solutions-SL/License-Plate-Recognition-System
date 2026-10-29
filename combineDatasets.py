@@ -74,24 +74,31 @@ def _source_tags(paths, source_names):
 
 
 def _collect(tags, paths):
+    """Images of every source. A source that contributes no image is an error (it would vanish)."""
     items, label_paths, inputs = [], {}, {}
     for tag, source in zip(tags, paths):
-        info = {"path": os.path.abspath(source), "images": 0, "without_label_skipped": 0, "unreadable": 0}
-        for split in SPLITS:
-            img_dir = os.path.join(source, split, "images")
-            lbl_dir = os.path.join(source, split, "labels")
-            if not os.path.isdir(img_dir):
+        found = di.discover_yolo_layout(source, SPLITS)
+        info = {"path": os.path.abspath(source), "layout": found.layout, "images": 0,
+                "without_label_skipped": 0, "unreadable": 0}
+        if found.unrecognized:
+            info["unrecognized_dirs"] = found.unrecognized
+        for split, img_path, label in found.entries:
+            if label is None:
+                info["without_label_skipped"] += 1
                 continue
-            for name in sorted(os.listdir(img_dir)):
-                if not name.lower().endswith(di.IMAGE_EXTENSIONS):
-                    continue
-                label = os.path.join(lbl_dir, os.path.splitext(name)[0] + ".txt")
-                if not os.path.isfile(label):
-                    info["without_label_skipped"] += 1
-                    continue
-                info["images"] += 1
-                label_paths[len(items)] = label
-                items.append(di.Item(tag, split, os.path.join(img_dir, name)))
+            info["images"] += 1
+            label_paths[len(items)] = label
+            items.append(di.Item(tag, split, img_path))
+        if info["images"] == 0:
+            if found.entries:
+                hint = f" ({info['without_label_skipped']} images found but no label files)"
+            elif found.unrecognized:
+                hint = f" (image folders not recognised as a split: {found.unrecognized})"
+            else:
+                hint = ""
+            raise ValueError(
+                f"source {tag!r} ({source}) contributes 0 images{hint}. Expected <split>/images, "
+                "images/<split> or a flat images/ + labels/ layout, with train/valid(val)/test split names.")
         inputs[tag] = info
     return items, label_paths, inputs
 
@@ -155,9 +162,12 @@ def combine_datasets(dataset_paths, output_dir, *, source_names=None, integrity=
     readable, unreadable = di.fingerprint_items(items, workers=workers)
     for it in unreadable:
         inputs[it.source]["unreadable"] += 1
+    for tag in tags:
+        if inputs[tag]["unreadable"] == inputs[tag]["images"]:
+            raise ValueError(f"source {tag!r} contributes 0 readable images ({inputs[tag]['images']} unreadable)")
     index_of = {id(it): i for i, it in enumerate(items)}
 
-    grouping = di.build_groups(readable, cfg)
+    grouping = di.build_groups(readable, cfg, workers=workers)
     split_of = di.assign_splits(readable, grouping, cfg.split_mode, cfg.ratios, cfg.seed, SPLITS)
     leakage = di.leakage_report(readable, split_of, cfg)
     leaked = {s: r for s, r in leakage.items() if r["any"] > 0}
@@ -232,7 +242,8 @@ def combine_datasets(dataset_paths, output_dir, *, source_names=None, integrity=
             "exact_md5_extra_files": grouping.stats["exact_md5_extra_files"],
         },
         "groups": {"count": grouping.stats["groups"], "max_size": grouping.stats["max_group_size"],
-                   "size_hist": grouping.stats["group_size_hist"]},
+                   "size_hist": grouping.stats["group_size_hist"], "orb": grouping.stats["orb"],
+                   "mirror_unconfirmed_grouped": grouping.stats["phash_mirror_unconfirmed"]},
         "split_counts": split_counts,
         "class_hist": {s: dict(hist[s]) for s in SPLITS},
         "images_without_boxes": no_boxes,
@@ -265,6 +276,8 @@ def main(argv=None):
     parser.add_argument("--phash-threshold", type=int, default=4)
     parser.add_argument("--ncc-min", type=float, default=0.95)
     parser.add_argument("--no-stem-dedup", action="store_true", help="Agrupa pero no descarta copias entre fuentes con el mismo stem")
+    parser.add_argument("--no-orb-link", action="store_true",
+                        help="Omite los enlaces ORB que agrupan recortes / marcas de agua / recoloreados (más rápido, más fugas)")
     parser.add_argument("--overwrite", action="store_true", help="Reemplaza los ficheros generados en una ejecución previa")
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="Procesos para las huellas (0 = serie)")
     args = parser.parse_args(argv)
@@ -276,6 +289,7 @@ def main(argv=None):
         phash_threshold=args.phash_threshold,
         ncc_min=args.ncc_min,
         stem_dedup=not args.no_stem_dedup,
+        orb_link=not args.no_orb_link,
         seed=args.seed,
         split_mode=args.split_mode,
         ratios=tuple(args.ratios),
