@@ -176,3 +176,64 @@ def test_script_exit_code_0_on_success(env, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(TRAINER_PATH, run_name="__main__")
     assert exc.value.code == 0
+
+
+# ------------------------------------------------------------------ round 2: run-name collisions
+
+
+def test_an_existing_run_directory_fails_fast_before_training(env, monkeypatch):
+    fake = install(monkeypatch, FakeRun())
+    os.makedirs(os.path.join(env.project, "taken", "weights"))
+    with pytest.raises(trainer.TrainingFailedError, match="already exists"):
+        trainer.train_yolov11s(env.data, project=env.project, name="taken", device="cpu")
+    assert fake.calls == []  # nothing was launched, so no training can be lost
+
+
+def test_main_reports_a_name_collision_without_training(env, monkeypatch, capsys):
+    fake = install(monkeypatch, FakeRun())
+    os.makedirs(os.path.join(env.project, "m9"))
+    assert trainer.main(argv_for(env, name="m9")) == 1
+    assert fake.calls == [] and "already exists" in capsys.readouterr().err
+
+
+class IncrementingRun(FakeRun):
+    """ultralytics with exist_ok=False when the run directory appears during training: it uses name2."""
+
+    def __init__(self, bump_to="2", **kw):
+        super().__init__(**kw)
+        self.bump_to = bump_to
+
+    def __call__(self, cmd, *args, **kwargs):
+        if "val" not in cmd:
+            opts = dict(a.split("=", 1) for a in cmd if "=" in a and not a.startswith("-"))
+            os.makedirs(os.path.join(opts["project"], opts["name"]), exist_ok=True)  # created by someone else meanwhile
+            cmd = [c if not c.startswith("name=") else f"name={opts['name']}{self.bump_to}" for c in cmd]
+        return super().__call__(cmd, *args, **kwargs)
+
+
+def test_a_completed_training_in_an_incremented_directory_is_found_not_lost(env, monkeypatch):
+    fake = install(monkeypatch, IncrementingRun())
+    result = trainer.train_yolov11s(env.data, project=env.project, name="race", device="cpu")
+    assert result.save_dir == os.path.join(env.project, "race2")
+    assert result.best_weights == os.path.join(env.project, "race2", "weights", "best.pt")
+    assert os.path.isfile(result.best_weights) and result.val_ok is True
+    val_cmd = fake.calls[1][0]
+    assert "name=race2_val" in val_cmd and f"model={result.best_weights}" in val_cmd
+
+
+def test_main_json_points_at_the_incremented_directory(env, monkeypatch):
+    install(monkeypatch, IncrementingRun(bump_to="3"))
+    out = env.tmp / "r.json"
+    assert trainer.main(argv_for(env, "--result-json", str(out), name="race")) == 0
+    assert json.loads(out.read_text())["best_weights"].endswith(os.path.join("race3", "weights", "best.pt"))
+
+
+def test_incremented_directories_with_stale_weights_are_not_accepted(env, monkeypatch):
+    stale = os.path.join(env.project, "old2", "weights")
+    os.makedirs(stale)
+    open(os.path.join(stale, "best.pt"), "wb").write(b"old")
+    old = time.time() - 3600
+    os.utime(os.path.join(stale, "best.pt"), (old, old))
+    install(monkeypatch, FakeRun(create_best=False))
+    with pytest.raises(trainer.TrainingFailedError, match="best.pt"):
+        trainer.train_yolov11s(env.data, project=env.project, name="old", device="cpu")

@@ -12,6 +12,7 @@ Exit codes: 0 = trained and validated, 1 = training failed, 3 = trained but vali
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -89,6 +90,28 @@ def build_val_command(
     ]
 
 
+def _resolve_run_dir(project: str, name: str, started: float) -> str:
+    """Directory that holds the weights this run wrote.
+
+    Normally ``project/name``. If the name was taken while training ran, ultralytics writes to
+    ``project/name2``, ``name3``...: the newest of those with weights newer than ``started`` is
+    used, so a finished training is never lost to a name clash.
+    """
+    exact = os.path.join(project, name)
+    fresh = []
+    if os.path.isdir(project):
+        for entry in os.listdir(project):
+            match = re.fullmatch(re.escape(name) + r"(\d*)", entry)
+            best = os.path.join(project, entry, "weights", "best.pt")
+            if match and os.path.isfile(best) and os.path.getmtime(best) >= started:
+                fresh.append((os.path.getmtime(best), int(match.group(1) or 0), os.path.join(project, entry)))
+    if not fresh or exact in [f[2] for f in fresh]:
+        return exact
+    chosen = max(fresh)[2]
+    print(f"Note: ultralytics wrote the run to {chosen} instead of {exact}", flush=True)
+    return chosen
+
+
 def train_yolov11s(
     data_path,
     epochs=20,
@@ -111,13 +134,18 @@ def train_yolov11s(
 
     Raises:
         FileNotFoundError: ``data_path`` does not exist.
-        TrainingFailedError: ultralytics exited with an error, or no fresh ``best.pt`` exists in
-            ``project/name``.
+        TrainingFailedError: ``project/name`` already exists (nothing is launched), ultralytics
+            exited with an error, or no fresh ``best.pt`` exists in the run directory.
     """
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"No se encontró el archivo data.yaml en {data_path}")
     project = os.path.abspath(project)
     name = name or datetime.now().strftime("train_%Y%m%d-%H%M%S")
+    if os.path.exists(os.path.join(project, name)):
+        raise TrainingFailedError(
+            f"run directory {os.path.join(project, name)} already exists; choose another --name "
+            "(ultralytics would silently write to a numbered sibling)"
+        )
 
     started = time.time()
     cmd = build_train_command(data_path, epochs, batch_size, image_size, device, model, project, name)
@@ -126,7 +154,7 @@ def train_yolov11s(
     if proc.returncode != 0:
         raise TrainingFailedError(f"ultralytics exited with {proc.returncode}")
 
-    save_dir = os.path.join(project, name)
+    save_dir = _resolve_run_dir(project, name, started)
     best = os.path.join(save_dir, "weights", "best.pt")
     if not os.path.isfile(best):
         raise TrainingFailedError(f"training reported success but {best} does not exist")
@@ -137,7 +165,7 @@ def train_yolov11s(
 
     val_ok = None
     if run_val:
-        val_cmd = build_val_command(best, data_path, device, project, f"{name}_val")
+        val_cmd = build_val_command(best, data_path, device, project, f"{os.path.basename(save_dir)}_val")
         print(f"\nValidating: {' '.join(val_cmd)}", flush=True)
         val_ok = subprocess.run(val_cmd).returncode == 0
         if not val_ok:
